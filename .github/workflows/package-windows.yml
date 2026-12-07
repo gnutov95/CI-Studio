@@ -26,6 +26,28 @@ jobs:
           if ($setup.Count -ne 1 -or $setup[0].Length -lt 1MB) { throw 'Windows installer missing or incomplete' }
           $hash = (Get-FileHash $setup[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $($setup[0].Name)" | Set-Content release/SHA256SUMS.txt -Encoding ascii
+      - name: Smoke test installed desktop app
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem release/CI-Studio-*-Windows-x64-Setup.exe
+          $installDir = Join-Path $env:RUNNER_TEMP CIStudioSmoke
+          $installer = Start-Process -FilePath $setup.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "Installer exit code: $($installer.ExitCode)" }
+          $env:CI_STUDIO_INSTALLED = Join-Path $installDir 'CI Studio.exe'
+          if (-not (Test-Path $env:CI_STUDIO_INSTALLED)) { throw 'Installed app missing' }
+          @'
+          const { _electron } = require('playwright-core');
+          (async () => {
+            const app = await _electron.launch({ executablePath: process.env.CI_STUDIO_INSTALLED, timeout: 20000 });
+            try {
+              const page = await app.firstWindow({ timeout: 15000 });
+              await page.getByRole('heading', { name: 'План пайплайна' }).waitFor({ timeout: 15000 });
+              await page.getByLabel('Платформа CI').selectOption('github');
+              await page.getByRole('heading', { name: 'ci-studio.yml' }).waitFor({ timeout: 15000 });
+            } finally { await app.close(); }
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          '@ | node -
+          if ($LASTEXITCODE -ne 0) { throw 'Installed application failed its smoke test' }
       - uses: actions/upload-artifact@v4
         with:
           name: CI-Studio-Windows-x64
