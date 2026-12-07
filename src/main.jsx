@@ -1,13 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { diffLines } from 'diff';
 import {
-  ArrowDownToLine, ArrowRight, Box, Braces, Check, ChevronDown, ChevronRight, CircleCheck,
+  Activity, AlertCircle, ArrowDownToLine, ArrowRight, Box, Braces, Check, ChevronDown, ChevronRight, CircleCheck,
   Code2, Copy, FlaskConical, FolderOpen, GitBranch, GitFork, Github, GitMerge, GitPullRequest,
-  Layers3, PanelRight, Plus, Send, Settings2, Sparkles, Terminal, X,
+  Info, Layers3, PanelRight, Plus, Send, Settings2, Sparkles, Terminal, X,
 } from 'lucide-react';
 import { actionsPath, demoPackage, detectPlan, generateActions, generatePipeline } from './pipeline.js';
 import { askAI, github, gitlab } from './services.js';
+import { localPreflight } from './ci-data.js';
+import RunMonitor from './run-monitor.jsx';
 import './style.css';
 
 const demoFiles = new Map([['package.json', JSON.stringify(demoPackage)], ['package-lock.json', '{}']]);
@@ -29,7 +31,24 @@ function Modal({ title, children, onClose }) {
   </dialog>;
 }
 
+function Preflight({ checks, loading }) {
+  const icons = { ok: CircleCheck, warning: AlertCircle, error: AlertCircle, info: Info };
+  return <section className="preflight" aria-label="Результаты проверки окружения" aria-busy={loading}>
+    <h3>Проверка окружения</h3>
+    <ul>{checks.map(({ level, title, detail }) => {
+      const Icon = icons[level];
+      return <li key={title} className={level}><Icon size={15}/><div><strong>{title}</strong><span>{detail}</span></div></li>;
+    })}</ul>
+    {loading && <p className="muted">Проверяем настройки проекта через API…</p>}
+  </section>;
+}
+
 function App() {
+  const [view, setView] = useState('plan');
+  const [runRef, setRunRef] = useState('');
+  const [checklist, setChecklist] = useState([]);
+  const [checking, setChecking] = useState(false);
+  const preflightVersion = useRef(0);
   const [project, setProject] = useState({ name: 'studio-web', ref: 'main', demo: true });
   const [plan, setPlan] = useState(() => detectPlan(demoPackage, demoFiles));
   const [target, setTarget] = useState('gitlab');
@@ -56,6 +75,10 @@ function App() {
   const checks = useRef(0);
 
   const isActions = target === 'github';
+  const gitlabClient = useMemo(() => activeGit ? gitlab(activeGit) : null, [activeGit]);
+  const githubClient = useMemo(() => activeGithub ? github(activeGithub) : null, [activeGithub]);
+  const monitorClient = githubClient || gitlabClient;
+  const targetClient = isActions ? githubClient : gitlabClient;
   const filePath = isActions ? project.path || actionsPath : '.gitlab-ci.yml';
   const filename = filePath.split('/').at(-1);
   const old = isActions ? '' : project.files?.get('.gitlab-ci.yml') ?? '';
@@ -82,6 +105,7 @@ function App() {
     setActiveGit(null);
     setActiveGithub(null);
     setGithubDraft(null);
+    setRunRef('');
     setTab(files.has('.gitlab-ci.yml') ? 'diff' : 'yaml');
     setExpanded(null);
     setPending(null);
@@ -156,6 +180,7 @@ function App() {
 
   async function publish(event) {
     event.preventDefault();
+    if (checking || checklist.some(item => item.level === 'error')) return;
     setBusy('publish');
     setNotice(null);
     try {
@@ -175,6 +200,7 @@ function App() {
         setPending(null);
         expectedOrigin = new URL(activeGit.host).origin;
       }
+      setRunRef((isActions ? result.head?.ref : result.source_branch) ?? '');
       const url = new URL(isActions ? result.html_url : result.web_url);
       if (url.protocol === 'https:' && url.origin === expectedOrigin) setMerge(url.href);
       setModal('');
@@ -223,10 +249,35 @@ function App() {
     finally { setAiBusy(false); }
   }
 
+  async function checkEnvironment() {
+    const version = ++preflightVersion.current;
+    const local = localPreflight(plan, project, isActions);
+    if (!targetClient) {
+      setChecklist([...local, { level: 'info', title: 'Проверка через API', detail: 'Подключите репозиторий выбранной платформы, чтобы проверить целевую ветку и настройки CI.' }]);
+      setChecking(false);
+      return;
+    }
+    setChecklist(local);
+    setChecking(true);
+    try {
+      const remote = await targetClient.environment(plan, project);
+      if (version === preflightVersion.current) setChecklist([...local, ...remote]);
+    } finally { if (version === preflightVersion.current) setChecking(false); }
+  }
+
   function openModal(value) {
     if (busy) return;
     setNotice(null);
     setModal(value);
+    if (value === 'publish' || value === 'preflight') void checkEnvironment();
+  }
+
+  function closeModal() {
+    if (busy) return;
+    preflightVersion.current++;
+    setChecking(false);
+    setModal('');
+    setNotice(null);
   }
 
   const lines = tab === 'diff'
@@ -239,7 +290,8 @@ function App() {
     <aside className="sidebar">
       <div className="brand"><div className="brand-icon"><GitMerge size={21}/></div><div>CI Studio<span>GitLab · GitHub</span></div></div>
       <div className="side-label">РАБОЧАЯ ОБЛАСТЬ</div>
-      <button className="nav selected" onClick={() => document.getElementById('plan').scrollIntoView()}><Layers3 size={17}/> Конструктор CI</button>
+      <button className={`nav ${view === 'plan' ? 'selected' : ''}`} onClick={() => setView('plan')}><Layers3 size={17}/> Конструктор CI</button>
+      <button className={`nav ${view === 'runs' ? 'selected' : ''}`} onClick={() => setView('runs')}><Activity size={17}/> Запуски CI</button>
       <button className="nav" onClick={() => openModal('git')}><GitFork size={17}/> Подключение GitLab</button>
       <button className="nav" onClick={() => openModal('github')}><Github size={17}/> Подключение GitHub</button>
       <button className="nav" onClick={() => { setAssistant(value => !value); }}><Sparkles size={17}/> ИИ-помощник</button>
@@ -254,16 +306,18 @@ function App() {
         <div className="top-actions"><span className="branch"><GitBranch size={14}/> {project.ref}</span><button className={`icon-btn top-icon ${assistant ? 'active' : ''}`} aria-label="ИИ-помощник" onClick={() => setAssistant(!assistant)}><PanelRight size={18}/></button></div>
       </header>
 
-      <div className="workspace">
+      {view === 'runs' ? <RunMonitor key={`${project.provider}:${project.name}:${project.sha}:${runRef}`}
+        client={monitorClient} provider={activeGithub ? 'GitHub Actions' : activeGit ? 'GitLab CI' : ''} initialRef={runRef} onConnect={openModal}/> : <div className="workspace">
         <div className="page-head">
           <div><div className="eyebrow"><span/> КОНСТРУКТОР CI</div><h1>План пайплайна</h1><p>Настройте задания и получите YAML для {providerName}.</p></div>
           <div className="page-actions">
             <button className="button" onClick={() => openModal('import')}><FolderOpen size={16}/> Импорт</button>
+            <button className="button" disabled={Boolean(busy)} onClick={() => openModal('preflight')}><Activity size={16}/> Проверка окружения</button>
             <button className="button primary" disabled={Boolean(busy) || Boolean(error)} onClick={verify}><CircleCheck size={17}/>{busy === 'verify' ? 'Проверяем…' : 'Проверить YAML'}</button>
           </div>
         </div>
 
-        {!modal && notice && <div role="status" className={`notice ${notice.error ? 'error' : ''}`}>{notice.text}{merge && <a href={merge} target="_blank" rel="noreferrer">{isActions ? 'Открыть PR' : 'Открыть MR'} <ArrowRight size={14}/></a>}</div>}
+        {!modal && notice && <div role="status" className={`notice ${notice.error ? 'error' : ''}`}>{notice.text}{merge && <a href={merge} target="_blank" rel="noreferrer">{isActions ? 'Открыть PR' : 'Открыть MR'} <ArrowRight size={14}/></a>}{merge && <button className="button small notice-action" onClick={() => setView('runs')}>К запускам</button>}</div>}
         <div className="columns">
           <div className="plan-column" id="plan">
             <section className="card setup">
@@ -329,7 +383,7 @@ function App() {
             </div>
           </section>
         </div>
-      </div>
+      </div>}
     </main>
 
     {assistant && <aside className="assistant-panel">
@@ -342,7 +396,7 @@ function App() {
     </aside>}
 
     <input type="file" multiple hidden ref={inputs} onChange={importFiles} accept=".json,.yaml,.yml,.lock,.nvmrc" />
-    {modal && <Modal title={{ import: 'Открыть проект', git: 'Подключение GitLab', github: 'Подключение GitHub', ai: 'Провайдер ИИ', publish: isActions ? 'Создать pull request' : 'Создать merge request' }[modal]} onClose={() => { if (!busy) { setModal(''); setNotice(null); } }}>
+    {modal && <Modal title={{ import: 'Открыть проект', git: 'Подключение GitLab', github: 'Подключение GitHub', preflight: 'Окружение CI', ai: 'Провайдер ИИ', publish: isActions ? 'Создать pull request' : 'Создать merge request' }[modal]} onClose={closeModal}>
       {notice && <div role="status" className={`notice ${notice.error ? 'error' : ''}`}>{notice.text}</div>}
       {modal === 'import' && <><p className="modal-copy">{window.ciDesktop
           ? 'Выберите папку с package.json. Мастер найдёт lockfile и существующий .gitlab-ci.yml.'
@@ -366,12 +420,14 @@ function App() {
           <Field key={key} label={label} placeholder={placeholder} value={ai[key]} required={key !== 'key'} type={key === 'key' ? 'password' : 'text'} autoComplete="off" onChange={event => setAi({ ...ai, [key]: event.target.value })}/>)}
         <div className="modal-actions"><button className="button primary" disabled={aiBusy}><Check size={16}/> Сохранить</button></div>
       </form>}
+      {modal === 'preflight' && <Preflight checks={checklist} loading={checking}/>}
       {modal === 'publish' && <form onSubmit={publish}>
         <p className="modal-copy">{isActions
           ? `GitHub добавит ${filePath} в отдельную ветку и откроет PR в ${project.ref}.`
           : pending ? `Ветка ${pending.branch} уже создана. Повторите создание MR для сохранённых изменений.` : `GitLab проверит YAML, создаст отдельную ветку с коммитом и откроет MR в ${project.ref}.`}</p>
         {(isActions ? githubDraft && githubDraft.content !== yaml : pending && pending.content !== yaml) && <div className="notice error">План изменился после первой попытки. Публикация продолжится с предыдущей версией YAML.</div>}
-        <div className="modal-actions"><button className="button primary" disabled={Boolean(busy)}><GitPullRequest size={16}/>{busy ? 'Публикуем…' : isActions ? 'Создать PR' : 'Создать MR'}</button></div>
+        <Preflight checks={checklist} loading={checking}/>
+        <div className="modal-actions"><button className="button primary" disabled={Boolean(busy) || checking || checklist.some(item => item.level === 'error')}><GitPullRequest size={16}/>{busy ? 'Публикуем…' : isActions ? 'Создать PR' : 'Создать MR'}</button></div>
       </form>}
     </Modal>}
   </div>;

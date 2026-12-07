@@ -21,3 +21,13 @@ nsis:
   createStartMenuShortcut: true
   installerIcon: packaging/icon.ico
   uninstallerIcon: packaging/icon.ico
+linux:
+  icon: packaging/icon.png
+  category: Development
+  syncDesktopName: true
+  target:
+    - AppImage
+    - deb
+  artifactName: CI-Studio-${version}-Linux-${arch}.${ext}
+deb:
+  maintainer: CI Studio <104350462+gnutov95@users.noreply.github.com>

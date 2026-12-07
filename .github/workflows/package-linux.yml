@@ -1,0 +1,62 @@
+name: Linux packages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run package:linux
+      - name: Verify packages and write checksums
+        run: |
+          cd release
+          test -f CI-Studio-*-Linux-*.AppImage
+          dpkg-deb --info CI-Studio-*-Linux-*.deb
+          sha256sum CI-Studio-*-Linux-*.AppImage CI-Studio-*-Linux-*.deb > SHA256SUMS.txt
+      - name: Launch the Linux packages
+        run: |
+          dpkg-deb --extract release/CI-Studio-*-Linux-*.deb "$RUNNER_TEMP/ci-studio-deb"
+          appimage=$(realpath release/CI-Studio-*-Linux-*.AppImage)
+          mkdir -p "$RUNNER_TEMP/ci-studio-appimage"
+          (cd "$RUNNER_TEMP/ci-studio-appimage" && "$appimage" --appimage-extract >/dev/null)
+          CI_STUDIO_DEB="$RUNNER_TEMP/ci-studio-deb" CI_STUDIO_APPIMAGE="$RUNNER_TEMP/ci-studio-appimage/squashfs-root" xvfb-run -a node <<'JS'
+          const { _electron } = require('playwright-core');
+          const { existsSync } = require('node:fs');
+          const { join } = require('node:path');
+          (async () => {
+            const candidates = [
+              join(process.env.CI_STUDIO_DEB, 'opt/CI Studio/ci-studio'),
+              join(process.env.CI_STUDIO_APPIMAGE, 'ci-studio'),
+            ];
+            for (const executablePath of candidates) {
+              if (!existsSync(executablePath)) throw new Error(`Packaged executable missing: ${executablePath}`);
+              const app = await _electron.launch({ executablePath, args: ['--no-sandbox'], timeout: 20000 });
+              try {
+                const page = await app.firstWindow({ timeout: 15000 });
+                await page.getByRole('heading', { name: 'План пайплайна' }).waitFor({ timeout: 15000 });
+                await page.getByRole('button', { name: 'Запуски CI', exact: true }).click();
+                await page.getByRole('heading', { name: 'Запуски CI' }).waitFor({ timeout: 15000 });
+              } finally { await app.close(); }
+            }
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CI-Studio-Linux-x64
+          path: |
+            release/CI-Studio-*-Linux-*.AppImage
+            release/CI-Studio-*-Linux-*.deb
+            release/SHA256SUMS.txt
+          if-no-files-found: error

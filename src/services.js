@@ -1,4 +1,5 @@
 import { actionsPath } from './pipeline.js';
+import { checkResult, gitlabArtifact } from './ci-data.js';
 
 const nodeProjectFiles = ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', '.nvmrc'];
 
@@ -18,21 +19,59 @@ async function readFiles(names, readFile) {
   return new Map(results.filter(Boolean));
 }
 
-async function request(url, options = {}) {
+async function request(url, options = {}, format = 'json') {
+  const { followArchive, ...init } = options;
   const result = window.ciDesktop
     ? await window.ciDesktop.request(url, options)
-    : await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(45000) })
+    : await fetch(url, { ...init, redirect: followArchive ? 'follow' : 'error', signal: AbortSignal.timeout(45000) })
         .then(async response => ({ status: response.status, text: await response.text() }));
-  let value;
-  try { value = JSON.parse(result.text); }
-  catch { throw new Error(`Сервис вернул ответ другого формата (HTTP ${result.status}).`); }
   if (result.status >= 400) {
-    const message = value?.error?.message ?? value?.message ?? value?.error;
+    let message;
+    try {
+      const value = JSON.parse(result.text);
+      message = value?.error?.message ?? value?.message ?? value?.error;
+    } catch { /* Proxy responses may be HTML or plain text. */ }
     const failure = new Error(`HTTP ${result.status}${message ? `: ${typeof message === 'string' ? message : JSON.stringify(message)}` : ''}`);
     failure.status = result.status;
     throw failure;
   }
-  return value;
+  if (format === 'text') return result.text;
+  try { return JSON.parse(result.text); }
+  catch { throw new Error(`Сервис вернул ответ другого формата (HTTP ${result.status}).`); }
+}
+
+async function downloadArtifact(url, headers, id) {
+  const filename = `ci-artifact-${id}.zip`;
+  if (window.ciDesktop) return window.ciDesktop.downloadArtifact(url, headers, filename);
+  const response = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(45000) });
+  if (!response.ok) throw new Error(`Артефакт недоступен (HTTP ${response.status}).`);
+  const objectUrl = URL.createObjectURL(await response.blob());
+  Object.assign(document.createElement('a'), { href: objectUrl, download: filename }).click();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  return true;
+}
+
+async function pages(load, select = result => result) {
+  const results = [];
+  for (let page = 1; page <= 10; page++) {
+    const rows = select(await load(page));
+    results.push(...rows);
+    if (rows.length < 100) break;
+  }
+  return results;
+}
+
+async function knownOrUnknown(name, load) {
+  try { return await load(); }
+  catch (error) { return checkResult('warning', name, `Не удалось подтвердить через API: ${error.message}`); }
+}
+
+function runRow(run, name, ref) {
+  return { id: run.id, name, ref, status: run.conclusion ?? run.status, date: run.created_at };
+}
+
+function jobRow(job, runner) {
+  return { id: job.id, name: job.name, status: job.conclusion ?? job.status, runner };
 }
 
 function serviceUrl(value, allowLocal = false) {
@@ -47,10 +86,11 @@ function serviceUrl(value, allowLocal = false) {
 export function gitlab(settings) {
   const host = serviceUrl(settings.host);
   const base = `${host}/api/v4/projects/${encodeURIComponent(settings.project.trim())}`;
+  const headers = settings.token ? { 'PRIVATE-TOKEN': settings.token } : {};
   function call(path = '', data) {
     return request(base + path, {
       method: data ? 'POST' : 'GET',
-      headers: { ...(settings.token ? { 'PRIVATE-TOKEN': settings.token } : {}), ...(data ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { ...headers, ...(data ? { 'Content-Type': 'application/json' } : {}) },
       ...(data ? { body: JSON.stringify(data) } : {}),
     });
   }
@@ -69,6 +109,49 @@ export function gitlab(settings) {
       return { ref, sha, files, name: project.path, id: project.id, defaultBranch: project.default_branch };
     },
     lint: (content, ref) => call('/ci/lint', { content, ref, dry_run: true, include_jobs: true }),
+    async runs(ref) {
+      const query = new URLSearchParams({ per_page: '30', ...(ref ? { ref } : {}) });
+      const runs = await call(`/pipelines?${query}`);
+      return runs.map(run => runRow(run, run.name || `Пайплайн #${run.iid ?? run.id}`, run.ref));
+    },
+    async runDetails(id) {
+      const rows = await pages(page => call(`/pipelines/${id}/jobs?per_page=100&page=${page}`));
+      return {
+        jobs: rows.map(job => jobRow(job, job.runner?.description)),
+        artifacts: rows.flatMap(job => {
+          const artifact = gitlabArtifact(job);
+          return artifact ? [{ ...artifact, job: job.name }] : [];
+        }),
+      };
+    },
+    jobLog: id => request(`${base}/jobs/${id}/trace`, { headers, followArchive: Boolean(window.ciDesktop) }, 'text'),
+    download: id => downloadArtifact(`${base}/jobs/${id}/artifacts`, headers, id),
+    async environment(plan, repo) {
+      const freshness = knownOrUnknown('Целевая ветка', async () => {
+        const branch = await call(`/repository/branches/${encodeURIComponent(repo.ref)}`);
+        return branch.commit.id === repo.sha
+          ? checkResult('ok', 'Целевая ветка', `${repo.ref} соответствует загруженному коммиту.`)
+          : checkResult('error', 'Целевая ветка изменилась', 'Загрузите проект заново, чтобы опубликовать изменения поверх актуального коммита.');
+      });
+      const runners = knownOrUnknown('Раннеры GitLab', async () => {
+        const list = await call('/runners?status=online&per_page=100');
+        const candidates = list.filter(runner => runner.online !== false && runner.paused !== true);
+        if (!candidates.length) return checkResult('warning', 'Раннеры GitLab', 'API не показал подключённых онлайн-раннеров. Задания могут ждать в очереди.');
+        const wanted = plan.tags.split(',').map(tag => tag.trim()).filter(Boolean);
+        const details = await Promise.allSettled(candidates.slice(0, 10).map(runner =>
+          runner.tag_list && typeof runner.run_untagged === 'boolean' ? runner : call(`/runners/${runner.id}`)));
+        const matching = details.some(result => {
+          if (result.status !== 'fulfilled') return false;
+          const runner = result.value;
+          if (runner.paused || runner.online === false) return false;
+          return wanted.length ? wanted.every(tag => runner.tag_list?.includes(tag)) : runner.run_untagged === true;
+        });
+        return matching
+          ? checkResult('ok', 'Раннеры GitLab', 'Найден онлайн-раннер с подходящими тегами или разрешением на запуск без тегов. Доступ для ветки и поддержка образа зависят от конфигурации раннера.')
+          : checkResult('warning', 'Раннеры GitLab', `Онлайн-раннеров видно: ${candidates.length}. Совпадение тегов или приём заданий без тегов подтвердить не удалось.`);
+      });
+      return Promise.all([freshness, runners]);
+    },
     async publish(content, repo, branch, onCommit) {
       const current = await call(`/repository/branches/${encodeURIComponent(repo.ref)}`);
       if (current.commit.id !== repo.sha) throw new Error('Ветка изменилась. Загрузите проект заново перед публикацией.');
@@ -91,14 +174,14 @@ export function github(settings) {
     throw new Error('Укажите репозиторий в формате owner/repo или ссылку на github.com.');
   }
   const base = `https://api.github.com/repos/${name}`;
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    ...(settings.token?.trim() ? { Authorization: `Bearer ${settings.token.trim()}` } : {}),
+  };
   function call(path = '', method = 'GET', data) {
     return request(base + path, {
       method,
-      headers: {
-        Accept: 'application/vnd.github+json',
-        ...(settings.token?.trim() ? { Authorization: `Bearer ${settings.token.trim()}` } : {}),
-        ...(data ? { 'Content-Type': 'application/json' } : {}),
-      },
+      headers: { ...headers, ...(data ? { 'Content-Type': 'application/json' } : {}) },
       ...(data ? { body: JSON.stringify(data) } : {}),
     });
   }
@@ -125,6 +208,46 @@ export function github(settings) {
       let path = actionsPath;
       for (let suffix = 2; paths.has(path.toLowerCase()); suffix++) path = actionsPath.replace('.yml', `-${suffix}.yml`);
       return { name: repository.name, defaultBranch: repository.default_branch, ref, sha, files, path };
+    },
+    async runs(ref) {
+      const query = new URLSearchParams({ per_page: '30', ...(ref ? { branch: ref } : {}) });
+      const result = await call(`/actions/runs?${query}`);
+      return result.workflow_runs.map(run => runRow(run, run.display_title || run.name || `Запуск #${run.run_number}`, run.head_branch));
+    },
+    async runDetails(id) {
+      const [jobs, archives] = await Promise.all([
+        pages(page => call(`/actions/runs/${id}/jobs?per_page=100&page=${page}`), result => result.jobs),
+        pages(page => call(`/actions/runs/${id}/artifacts?per_page=100&page=${page}`), result => result.artifacts)
+          .then(items => ({ items }), error => ({ items: [], error: error.message })),
+      ]);
+      return {
+        jobs: jobs.map(job => jobRow(job, job.runner_name)),
+        artifacts: archives.items.map(item => ({ id: item.id, name: item.name, size: item.size_in_bytes, expired: item.expired })),
+        artifactsError: archives.error,
+      };
+    },
+    jobLog: id => request(`${base}/actions/jobs/${id}/logs`, { headers, followArchive: true }, 'text'),
+    download: id => downloadArtifact(`${base}/actions/artifacts/${id}/zip`, headers, id),
+    async environment(_plan, repo) {
+      const freshness = knownOrUnknown('Целевая ветка', async () => {
+        const branch = await branchInfo(repo.ref);
+        return branch.commit.sha === repo.sha
+          ? checkResult('ok', 'Целевая ветка', `${repo.ref} соответствует загруженному коммиту.`)
+          : checkResult('error', 'Целевая ветка изменилась', 'Загрузите проект заново перед публикацией.');
+      });
+      const access = knownOrUnknown('Права на репозиторий', async () => {
+        const info = await call();
+        if (info.archived || info.disabled) return checkResult('error', 'Репозиторий недоступен для записи', 'Репозиторий архивирован или отключён.');
+        if (info.permissions?.push === false) return checkResult('error', 'Запись в репозиторий', 'GitHub сообщает, что текущий пользователь не может отправлять изменения.');
+        return checkResult('info', 'Права токена', 'Для публикации требуются Contents, Workflows и Pull requests на запись. Доступ конкретного токена подтверждается при записи.');
+      });
+      const policy = knownOrUnknown('Политика GitHub Actions', async () => {
+        const current = await call('/actions/permissions');
+        if (current.enabled === false) return checkResult('warning', 'GitHub Actions выключен', 'Файл можно опубликовать, но Actions не запустит сборку, пока не включён в настройках.');
+        if (current.enabled && current.allowed_actions === 'all') return checkResult('ok', 'Политика GitHub Actions', 'Actions включён, политика репозитория разрешает используемые actions.');
+        return checkResult('warning', 'Политика GitHub Actions', 'Проверьте разрешения используемых actions и требования к закреплению их версий.');
+      });
+      return Promise.all([freshness, access, policy]);
     },
     async publish(repo, draft) {
       const branch = await optionalRead(() => branchInfo(draft.branch));
