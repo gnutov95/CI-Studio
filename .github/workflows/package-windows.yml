@@ -1,0 +1,35 @@
+name: Windows installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run package:windows
+      - name: Verify package and write checksum
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem release/CI-Studio-*-Windows-x64-Setup.exe)
+          if ($setup.Count -ne 1 -or $setup[0].Length -lt 1MB) { throw 'Windows installer missing or incomplete' }
+          $hash = (Get-FileHash $setup[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($setup[0].Name)" | Set-Content release/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CI-Studio-Windows-x64
+          path: |
+            release/CI-Studio-*-Windows-x64-Setup.exe
+            release/SHA256SUMS.txt
+          if-no-files-found: error

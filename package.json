@@ -1,0 +1,28 @@
+{
+  "name": "ci-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "desktop.cjs",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build --base ./",
+    "desktop": "npm run build && electron .",
+    "test": "node --test",
+    "package:windows": "npm run build && electron-builder --win nsis --x64 --publish never"
+  },
+  "devDependencies": {
+    "diff": "^8.0.2",
+    "lucide-react": "^0.468.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "yaml": "^2.8.2",
+    "electron": "39.8.10",
+    "vite": "^7.0.0",
+    "playwright-core": "^1.56.0",
+    "electron-builder": "26.18.1"
+  },
+  "description": "Desktop pipeline builder for GitLab CI and GitHub Actions",
+  "author": "CI Studio",
+  "productName": "CI Studio"
+}

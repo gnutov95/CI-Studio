@@ -1,0 +1,23 @@
+appId: studio.ci.desktop
+productName: CI Studio
+directories:
+  output: release
+files:
+  - dist/**
+  - desktop.cjs
+  - preload.cjs
+  - project-files.cjs
+  - packaging/icon.png
+asar: true
+win:
+  icon: packaging/icon.ico
+  target: nsis
+  artifactName: CI-Studio-${version}-Windows-${arch}-Setup.${ext}
+  signExecutable: false
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  installerIcon: packaging/icon.ico
+  uninstallerIcon: packaging/icon.ico
