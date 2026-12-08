@@ -29,7 +29,9 @@ async function fetchArchive(url, headers, signal) {
     await response.body?.cancel();
     if (!location) break;
     const next = webTarget(new URL(location, target));
-    if (next.protocol !== 'https:') throw new Error('Хранилище перенаправило запрос на небезопасный адрес.');
+    if (next.protocol !== 'https:' && next.origin !== target.origin) {
+      throw new Error('Хранилище перенаправило запрос на другой адрес без HTTPS.');
+    }
     if (next.origin !== target.origin) headers = {};
     target = next;
   }
@@ -65,6 +67,15 @@ ipcMain.handle('ci:download-artifact', async (event, url, headers, filename) => 
   } finally {
     await rm(temporary, { force: true });
   }
+});
+
+ipcMain.handle('ci:open-http-gitlab', async (event, url, host) => {
+  if (event.senderFrame.url !== entryUrl) throw new Error('Недоступный источник запроса');
+  const target = webTarget(url);
+  if (target.protocol !== 'http:' || target.origin !== webTarget(host).origin) {
+    throw new Error('Ссылка не относится к подключённому GitLab.');
+  }
+  await shell.openExternal(target.href);
 });
 
 ipcMain.handle('ci:open-project', async event => {

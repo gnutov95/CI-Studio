@@ -74,17 +74,21 @@ function jobRow(job, runner) {
   return { id: job.id, name: job.name, status: job.conclusion ?? job.status, runner };
 }
 
-function serviceUrl(value, allowLocal = false) {
-  const url = new URL(value);
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-  if ((url.protocol !== 'https:' && !(allowLocal && local && url.protocol === 'http:')) || url.username || url.password || url.search || url.hash) {
-    throw new Error('Введите базовый адрес HTTPS. Для локального ИИ доступен HTTP через localhost.');
+function serviceUrl(value, allowHttp, message) {
+  let url;
+  try { url = new URL(value.trim()); }
+  catch { throw new Error(message); }
+  if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && allowHttp(url))) || url.username || url.password || url.search || url.hash) {
+    throw new Error(message);
   }
   return url.href.replace(/\/$/, '');
 }
 
 export function gitlab(settings) {
-  const host = serviceUrl(settings.host);
+  const desktop = Boolean(window.ciDesktop);
+  const host = serviceUrl(settings.host, () => desktop && settings.allowHttp === true, desktop
+    ? 'Укажите адрес HTTPS или разрешите подключение по HTTP в настройках GitLab.'
+    : 'В браузере нужен адрес HTTPS. Подключение к GitLab по HTTP доступно в десктопном приложении.');
   const base = `${host}/api/v4/projects/${encodeURIComponent(settings.project.trim())}`;
   const headers = settings.token ? { 'PRIVATE-TOKEN': settings.token } : {};
   function call(path = '', data) {
@@ -277,7 +281,9 @@ export function github(settings) {
 }
 
 export async function askAI(settings, conversation) {
-  const base = serviceUrl(settings.url, true);
+  const base = serviceUrl(settings.url,
+    url => ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname),
+    'Введите базовый адрес HTTPS. Для локального ИИ доступен HTTP через localhost.');
   const result = await request(`${base}/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(settings.key ? { Authorization: `Bearer ${settings.key}` } : {}) },

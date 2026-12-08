@@ -13,7 +13,7 @@ import RunMonitor from './run-monitor.jsx';
 import './style.css';
 
 const demoFiles = new Map([['package.json', JSON.stringify(demoPackage)], ['package-lock.json', '{}']]);
-const initialGit = { host: 'https://gitlab.com', project: '', ref: '', token: '' };
+const initialGit = { host: 'https://gitlab.com', project: '', ref: '', token: '', allowHttp: false };
 const initialGithub = { repository: '', ref: '', token: '' };
 const initialAi = { url: 'https://api.openai.com/v1', model: '', key: '' };
 const jobIcons = { lint: Code2, test: FlaskConical, build: Box };
@@ -60,6 +60,7 @@ function App() {
   const [expanded, setExpanded] = useState(null);
   const [modal, setModal] = useState('');
   const [git, setGit] = useState(initialGit);
+  const httpGitlab = /^http:\/\//i.test(git.host.trim());
   const [activeGit, setActiveGit] = useState(null);
   const [ai, setAi] = useState(initialAi);
   const [activeAi, setActiveAi] = useState(null);
@@ -202,11 +203,20 @@ function App() {
       }
       setRunRef((isActions ? result.head?.ref : result.source_branch) ?? '');
       const url = new URL(isActions ? result.html_url : result.web_url);
-      if (url.protocol === 'https:' && url.origin === expectedOrigin) setMerge(url.href);
+      if (url.origin === expectedOrigin && (url.protocol === 'https:' || (!isActions && activeGit.allowHttp && url.protocol === 'http:' && !url.username && !url.password))) {
+        setMerge(url.href);
+      }
       setModal('');
       setNotice({ text: isActions ? 'Pull request создан.' : 'Merge request создан.' });
     } catch (failure) { setNotice({ error: true, text: failure.message }); }
     finally { setBusy(''); }
+  }
+
+  async function openMerge(event) {
+    if (!merge?.startsWith('http:')) return;
+    event.preventDefault();
+    try { await window.ciDesktop.openHttpGitlab(merge, activeGit.host); }
+    catch (error) { setNotice({ error: true, text: error.message }); }
   }
 
   async function download() {
@@ -317,7 +327,7 @@ function App() {
           </div>
         </div>
 
-        {!modal && notice && <div role="status" className={`notice ${notice.error ? 'error' : ''}`}>{notice.text}{merge && <a href={merge} target="_blank" rel="noreferrer">{isActions ? 'Открыть PR' : 'Открыть MR'} <ArrowRight size={14}/></a>}{merge && <button className="button small notice-action" onClick={() => setView('runs')}>К запускам</button>}</div>}
+        {!modal && notice && <div role="status" className={`notice ${notice.error ? 'error' : ''}`}>{notice.text}{merge && <a href={merge} target="_blank" rel="noreferrer" onClick={openMerge}>{isActions ? 'Открыть PR' : 'Открыть MR'} <ArrowRight size={14}/></a>}{merge && <button className="button small notice-action" onClick={() => setView('runs')}>К запускам</button>}</div>}
         <div className="columns">
           <div className="plan-column" id="plan">
             <section className="card setup">
@@ -403,7 +413,13 @@ function App() {
           : 'Выберите package.json, файл блокировки зависимостей и существующий .gitlab-ci.yml, если он есть.'}</p><div className="modal-actions"><button className="button" disabled={Boolean(busy)} onClick={() => setModal('github')}><Github size={16}/> GitHub</button><button className="button" disabled={Boolean(busy)} onClick={() => setModal('git')}><GitFork size={16}/> GitLab</button><button className="button primary" disabled={Boolean(busy)} onClick={() => window.ciDesktop ? openDirectory() : inputs.current.click()}><FolderOpen size={16}/> {window.ciDesktop ? 'Выбрать папку' : 'Выбрать файлы'}</button></div></>}
       {modal === 'git' && <form onSubmit={event => connect(event, 'gitlab')}>
         {[[ 'host', 'Адрес GitLab', 'https://gitlab.com' ], [ 'project', 'Путь или ID проекта', 'group/project' ], [ 'ref', 'Ветка', 'Ветка по умолчанию' ], [ 'token', 'Токен доступа', 'Для приватного проекта или записи' ]].map(([key, label, placeholder]) =>
-          <Field key={key} label={label} placeholder={placeholder} value={git[key]} required={['host', 'project'].includes(key)} type={key === 'token' ? 'password' : 'text'} autoComplete="off" onChange={event => setGit({ ...git, [key]: event.target.value })}/>)}
+          <Field key={key} label={label} placeholder={placeholder} value={git[key]} required={['host', 'project'].includes(key)} type={key === 'token' ? 'password' : 'text'} autoComplete="off" onChange={event => setGit({ ...git, [key]: event.target.value, allowHttp: key === 'host' ? false : git.allowHttp })}/>)}
+        {httpGitlab && (window.ciDesktop
+          ? <div className="http-consent">
+              <label><input type="checkbox" checked={git.allowHttp} onChange={event => setGit({ ...git, allowHttp: event.target.checked })}/> Разрешить подключение по HTTP</label>
+              <p>По HTTP токен передаётся без шифрования. Используйте этот режим в доверенной сети или через корпоративный VPN.</p>
+            </div>
+          : <p className="error-text">Подключение по HTTP доступно в десктопном приложении.</p>)}
         <p className="modal-copy">Токен используется в текущем сеансе. Для создания MR нужен доступ API на запись.</p>
         <div className="modal-actions"><button className="button primary" disabled={Boolean(busy)}>{busy ? 'Загружаем…' : 'Загрузить проект'}</button></div>
       </form>}
